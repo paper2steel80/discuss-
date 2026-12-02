@@ -411,9 +411,68 @@ function bindProfAuth(){
   goBtn.addEventListener('click', submit);
   input.addEventListener('keydown', (e)=>{ if(e.key==='Enter') submit(); });
 }
+/* ---------- Session list (index) ----------
+   The list used to be saved under this browser's anonymous login ID only, so clearing
+   browser data, Safari's 7-day storage cleanup, or using another device made the whole
+   list vanish (the sessions themselves were never deleted). It now lives in the shared
+   area so it's the same on every device, and older per-browser lists are merged back in. */
+function normalizeIndex(v){
+  if(!v) return [];
+  const arr = Array.isArray(v) ? v : Object.values(v);
+  return arr.filter(e=>e && e.code);
+}
+function mergeIndexes(...lists){
+  const byCode = {};
+  lists.flat().forEach(e=>{
+    if(!e || !e.code) return;
+    const prev = byCode[e.code];
+    if(!prev || (e.createdAt||0) >= (prev.createdAt||0)) byCode[e.code] = {...prev, ...e};
+  });
+  return Object.values(byCode);
+}
+async function saveIndex(){
+  await sSet('disc-session-index', PROF.index, true);
+}
+// Light recovery: collects every old per-browser list ever saved to this database.
+async function recoverIndexesFromAllBrowsers(){
+  try{
+    await authReady;
+    const snap = await fbDb.ref('users').once('value');
+    const users = snap.val() || {};
+    return Object.values(users).map(u=>normalizeIndex(u && u['session-index'])).flat();
+  }catch(e){ console.error('recover (light) failed', e); return []; }
+}
+// Deep recovery: reads every session that still exists in the database, even ones that
+// were never in any list. Slower, since sessions can include reading-material files.
+async function recoverIndexFromAllSessions(){
+  try{
+    await authReady;
+    const snap = await fbDb.ref('shared/disc-session').once('value');
+    const sessions = snap.val() || {};
+    return Object.entries(sessions).filter(([,s])=>s && typeof s==='object').map(([code,s])=>({
+      code: s.roomCode || code, subject: s.subject, week: s.week, question: s.question, createdAt: s.createdAt || 0
+    }));
+  }catch(e){ console.error('recover (deep) failed', e); return []; }
+}
+async function loadIndex(){
+  const shared = normalizeIndex(await sGet('disc-session-index', true));
+  const mine = normalizeIndex(await sGet('session-index', false));
+  let merged = mergeIndexes(shared, mine);
+  const migrated = await sGet('disc-session-index-migrated', true);
+  if(!migrated){
+    // one-time: pull in every old per-browser list so nothing created before this fix is lost
+    merged = mergeIndexes(merged, await recoverIndexesFromAllBrowsers());
+    await sSet('disc-session-index-migrated', true, true);
+  }
+  if(merged.length !== shared.length){
+    PROF.index = merged;
+    await saveIndex();
+  }
+  return merged;
+}
 async function enterProfMode(){
   ROLE='prof';
-  PROF.index = await sGet('session-index', false) || [];
+  PROF.index = await loadIndex();
   PROF_VIEW='dashboard';
   render();
 }
@@ -453,7 +512,12 @@ function viewDashboard(){
       <button class="secondary" id="dash-open-code-btn" style="flex:0 0 auto;">Open</button>
     </div>
     <div id="dash-open-error" class="error-text"></div>
-    <p style="font-size:13px;color:var(--charcoal-soft);margin:8px 0 0;">Use this on a different computer/browser, since the classroom list above is saved per device but session data itself is shared everywhere.</p>
+  </div>
+  <div class="card">
+    <label>Missing sessions?</label>
+    <button class="secondary" id="dash-recover-btn">🔍 Find all sessions in the database</button>
+    <div id="dash-recover-status" style="font-size:13.5px;color:var(--mint-deep);margin-top:8px;"></div>
+    <p style="font-size:13px;color:var(--charcoal-soft);margin:8px 0 0;">Scans every session still stored and adds any that are missing from the list. May take a little while if sessions have reading-material files.</p>
   </div>
   <hr class="hairline">
   <div id="dash-list" class="course-grid">
@@ -494,6 +558,23 @@ function bindDashboard(){
     dashOpenWeeks = new Set();
     PROF_VIEW='course'; render();
   });
+  document.getElementById('dash-recover-btn').addEventListener('click', async (ev)=>{
+    const btn = ev.currentTarget;
+    const statusEl = document.getElementById('dash-recover-status');
+    btn.disabled = true;
+    statusEl.textContent = 'Scanning the database…';
+    const before = PROF.index.length;
+    const fromBrowsers = await recoverIndexesFromAllBrowsers();
+    const fromSessions = await recoverIndexFromAllSessions();
+    // only keep entries whose session data actually still exists
+    const existing = new Set(fromSessions.map(e=>e.code));
+    PROF.index = mergeIndexes(PROF.index, fromBrowsers, fromSessions).filter(e=>existing.size===0 || existing.has(e.code));
+    await saveIndex();
+    const added = PROF.index.length - before;
+    statusEl.textContent = `Done — ${PROF.index.length} session(s) in total` + (added>0 ? `, ${added} recovered.` : '. Nothing was missing.');
+    btn.disabled = false;
+    setTimeout(()=>render(), 1200);
+  });
   document.getElementById('dash-open-code-btn').addEventListener('click', async ()=>{
     const code = document.getElementById('dash-open-code').value.trim();
     const errEl = document.getElementById('dash-open-error');
@@ -503,7 +584,7 @@ function bindDashboard(){
     errEl.textContent = '';
     if(!PROF.index.some(x=>x.code===code)){
       PROF.index.push({code, subject:session.subject, week:session.week, question:session.question, createdAt: session.createdAt || Date.now()});
-      await sSet('session-index', PROF.index, false);
+      await saveIndex();
     }
     PROF.activeSession = session; PROF_VIEW='progress'; render();
   });
@@ -567,7 +648,7 @@ function bindProfCourse(){
       if(session){ session.subject = trimmed; await sSet(`disc-session:${idx.code}`, session); }
       idx.subject = trimmed;
     }
-    await sSet('session-index', PROF.index, false);
+    await saveIndex();
     PROF.viewingCourse = trimmed;
     render();
   });
@@ -588,7 +669,7 @@ function bindProfCourse(){
       }
     }
     PROF.index = PROF.index.filter(x=>(x.subject||'Untitled course')!==course);
-    await sSet('session-index', PROF.index, false);
+    await saveIndex();
     PROF_VIEW='dashboard'; render();
   });
   document.querySelectorAll('[data-week-toggle]').forEach(el=>el.addEventListener('click', ()=>{
@@ -599,7 +680,13 @@ function bindProfCourse(){
   document.querySelectorAll('[data-open]').forEach(b=>b.addEventListener('click', async ()=>{
     const code = b.dataset.open;
     const session = await sGet(`disc-session:${code}`);
-    if(!session){ alert('This session could not be found. It may have been removed.'); return; }
+    if(!session){
+      alert('This session could not be found — it was probably deleted earlier. Removing it from the list.');
+      PROF.index = PROF.index.filter(e=>e.code!==code);
+      await saveIndex();
+      render();
+      return;
+    }
     PROF.activeSession = session; PROF_VIEW='progress'; render();
   }));
   document.querySelectorAll('[data-edit]').forEach(b=>b.addEventListener('click', async ()=>{
@@ -622,7 +709,7 @@ function bindProfCourse(){
       await sDel(`disc-session:${code}`);
     }
     PROF.index = PROF.index.filter(s=>s.code!==code);
-    await sSet('session-index', PROF.index, false);
+    await saveIndex();
     render();
   }));
 }
@@ -834,7 +921,7 @@ function bindProfCreate(){
     await sSet(`disc-session:${code}`, session);
 
     PROF.index.push({code, subject, week, question, createdAt: session.createdAt});
-    await sSet('session-index', PROF.index, false);
+    await saveIndex();
 
     PROF.activeSession = session; PROF_VIEW='progress'; render();
   });
@@ -1025,7 +1112,7 @@ function bindProfEdit(){
 
     const idxEntry = PROF.index.find(x=>x.code===s.roomCode);
     if(idxEntry){ idxEntry.subject = subject; idxEntry.week = week; idxEntry.question = question; }
-    await sSet('session-index', PROF.index, false);
+    await saveIndex();
 
     PROF.editingSession = null; PROF_VIEW='course'; render();
   });
