@@ -166,6 +166,89 @@ async function sList(prefix, shared=true){
   }catch(e){ console.error('sList error', prefix, e); return []; }
 }
 function sleep(ms){ return new Promise(r=>setTimeout(r, ms)); }
+
+/* ---------- Instructor data: shared storage + recovery ----------
+   Quizzes, the quiz list, session history and the word-cloud list used to be saved under
+   this browser's anonymous login ID, so clearing browser data or switching devices hid
+   them. They now live in the shared area; older per-browser copies are merged back in. */
+function toArr(v){ if(!v) return []; return (Array.isArray(v)?v:Object.values(v)).filter(e=>e && typeof e==='object'); }
+// later lists win on conflicts, so pass legacy lists first and the current shared list last
+function mergeBy(key, ...lists){
+  const m = {};
+  lists.flat().forEach(e=>{ if(!e || !e[key]) return; m[e[key]] = {...(m[e[key]]||{}), ...e}; });
+  return Object.values(m);
+}
+async function readAllLegacyUsers(){
+  try{ await authReady; const snap = await fbDb.ref('users').once('value'); return snap.val() || {}; }
+  catch(e){ console.error('legacy read failed', e); return {}; }
+}
+async function readSharedNode(path){
+  try{ await authReady; const snap = await fbDb.ref('shared/'+path).once('value'); return snap.val() || {}; }
+  catch(e){ console.error('shared read failed', path, e); return {}; }
+}
+async function getQuizSet(qid){
+  const q = await sGet(`quiz-set:${qid}`, true);
+  if(q) return q;
+  const users = await readAllLegacyUsers();
+  for(const u of Object.values(users)){
+    const s = u && u['quiz-set'] && u['quiz-set'][qid];
+    if(s){ await sSet(`quiz-set:${qid}`, s, true); return s; }
+  }
+  return null;
+}
+async function deleteQuizSetEverywhere(qid){
+  await sDel(`quiz-set:${qid}`, true);
+  const users = await readAllLegacyUsers();
+  for(const uidKey of Object.keys(users)){
+    if(users[uidKey] && users[uidKey]['quiz-set'] && users[uidKey]['quiz-set'][qid]){
+      try{ await fbDb.ref(`users/${uidKey}/quiz-set/${qid}`).remove(); }catch(e){ console.error(e); }
+    }
+  }
+}
+// deep=false: one-time merge of old per-browser data (runs automatically once).
+// deep=true: also rebuilds lists from every session still stored (the "Find all" button).
+async function migrateInstructorData(deep){
+  if(!deep && await sGet('ct-migrated', true)) return null;
+  const users = await readAllLegacyUsers();
+  const sharedSets = await readSharedNode('quiz-set');
+  let legacyQ = [], legacyLog = [], legacyWC = [];
+  for(const u of Object.values(users)){
+    if(!u) continue;
+    legacyQ = legacyQ.concat(toArr(u['quiz-set-index']));
+    legacyLog = legacyLog.concat(toArr(u['quiz-session-log']));
+    legacyWC = legacyWC.concat(toArr(u['wc-index']));
+    for(const [qid, s] of Object.entries(u['quiz-set'] || {})){
+      if(s && !sharedSets[qid]){ await sSet(`quiz-set:${qid}`, s, true); sharedSets[qid] = s; }
+    }
+  }
+  let qIdx = mergeBy('id', legacyQ, toArr(await sGet('quiz-set-index', true)));
+  // a quiz whose content exists but was never listed still gets listed
+  for(const [qid, s] of Object.entries(sharedSets)){
+    if(s && !qIdx.some(e=>e.id===qid)) qIdx.push({id:qid, title:s.title||'Untitled quiz', questionCount:toArr(s.questions).length, createdAt:0});
+  }
+  qIdx = qIdx.filter(e=>sharedSets[e.id]);
+  let qLog = mergeBy('code', legacyLog, toArr(await sGet('quiz-session-log', true)));
+  let wIdx = mergeBy('code', legacyWC, toArr(await sGet('wc-index', true)));
+  if(deep){
+    const quizSessions = await readSharedNode('quiz-session');
+    for(const [code, s] of Object.entries(quizSessions)){
+      if(!s || qLog.some(e=>e.code===code)) continue;
+      const match = s.quizId ? qIdx.find(q=>q.id===s.quizId) : qIdx.find(q=>q.title===s.title);
+      if(match) qLog.push({code, quizId:match.id, quizTitle:s.title, className:s.className||null, mode:s.mode||'pending', startedAt:s.createdAt||0});
+    }
+    qLog = qLog.filter(e=>quizSessions[e.code]);
+    const wcSessions = await readSharedNode('wc-session');
+    for(const [code, s] of Object.entries(wcSessions)){
+      if(s && !wIdx.some(e=>e.code===code)) wIdx.push({code, prompt:s.prompt, maxWords:s.maxWords||1, createdAt:s.createdAt||0});
+    }
+    wIdx = wIdx.filter(e=>wcSessions[e.code]);
+  }
+  await sSet('quiz-set-index', qIdx, true);
+  await sSet('quiz-session-log', qLog, true);
+  await sSet('wc-index', wIdx, true);
+  await sSet('ct-migrated', true, true);
+  return {quizzes:qIdx.length, sessions:qLog.length, wordClouds:wIdx.length};
+}
 function uid(){ return Math.random().toString(36).slice(2,9); }
 function roomCode(){ return String(Math.floor(1000+Math.random()*9000)); }
 function esc(s){ return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
@@ -368,13 +451,26 @@ function viewProfHome(){
     <div class="menu-tile" data-tool="quiz"><span class="icon">📝</span><span class="name">Quiz</span></div>
     <div class="menu-tile" data-tool="wc"><span class="icon">☁️</span><span class="name">Word Cloud</span></div>
     <div class="menu-tile" data-tool="stopwatch"><span class="icon">⏱️</span><span class="name">Stopwatch</span></div>
+  </div>
+  <div class="card" style="margin-top:22px;">
+    <label>Missing quizzes, results or word clouds?</label>
+    <button class="secondary" id="ct-recover-btn">🔍 Find everything in the database</button>
+    <div id="ct-recover-status" style="font-size:13.5px;color:var(--mint-deep);margin-top:8px;"></div>
   </div>`;
 }
 function bindProfHome(){
+  document.getElementById('ct-recover-btn').addEventListener('click', async (ev)=>{
+    const btn = ev.currentTarget, statusEl = document.getElementById('ct-recover-status');
+    btn.disabled = true; statusEl.textContent = 'Scanning the database…';
+    const r = await migrateInstructorData(true);
+    statusEl.textContent = r ? `Done — ${r.quizzes} quiz(zes), ${r.sessions} past quiz session(s), ${r.wordClouds} word cloud(s).` : 'Done.';
+    btn.disabled = false;
+  });
   document.querySelectorAll('[data-tool]').forEach(el=>el.addEventListener('click', async ()=>{
     const tool = el.dataset.tool;
-    if(tool==='quiz'){ PROF.quizIndex = await sGet('quiz-set-index', false) || []; PROF.quizSessionLog = await sGet('quiz-session-log', false) || []; PROF_VIEW='quiz-home'; }
-    else if(tool==='wc'){ PROF.wcIndex = await sGet('wc-index', false) || []; PROF_VIEW='wc-list'; }
+    if(tool==='quiz' || tool==='wc') await migrateInstructorData(false);
+    if(tool==='quiz'){ PROF.quizIndex = toArr(await sGet('quiz-set-index', true)); PROF.quizSessionLog = toArr(await sGet('quiz-session-log', true)); PROF_VIEW='quiz-home'; }
+    else if(tool==='wc'){ PROF.wcIndex = toArr(await sGet('wc-index', true)); PROF_VIEW='wc-list'; }
     else if(tool==='stopwatch'){ PROF_VIEW='stopwatch'; }
     render();
   }));
@@ -489,7 +585,7 @@ function bindQuizCourse(){
   }));
   document.querySelectorAll('[data-edit-quiz]').forEach(b=>b.addEventListener('click', async ()=>{
     const qid = b.dataset.editQuiz;
-    const qset = await sGet(`quiz-set:${qid}`, false);
+    const qset = await getQuizSet(qid);
     if(!qset){ alert('This quiz could not be found.'); return; }
     PROF.editingQuizId = qid;
     PROF.editingQuizData = qset;
@@ -498,26 +594,26 @@ function bindQuizCourse(){
   document.querySelectorAll('[data-del-quiz]').forEach(b=>b.addEventListener('click', async ()=>{
     if(!confirm('Delete this quiz?')) return;
     const qid = b.dataset.delQuiz;
-    await sDel(`quiz-set:${qid}`, false);
+    await deleteQuizSetEverywhere(qid);
     PROF.quizIndex = PROF.quizIndex.filter(q=>q.id!==qid);
-    await sSet('quiz-set-index', PROF.quizIndex, false);
+    await sSet('quiz-set-index', PROF.quizIndex, true);
     render();
   }));
 }
 async function startQuizLobby(qid){
-  const qset = await sGet(`quiz-set:${qid}`, false);
+  const qset = await getQuizSet(qid);
   if(!qset) return;
   const className = prompt('Class section name — lets you run the same quiz separately for different classes (e.g., "Section 1", "Tuesday class"):', '');
   if(className===null) return; // cancelled
   const code = roomCode();
-  const session = { roomCode:code, mode:null, liveStarted:false, title:qset.title, className: className.trim() || null,
+  const session = { roomCode:code, quizId:qid, mode:null, liveStarted:false, title:qset.title, className: className.trim() || null,
     questions:qset.questions, currentIndex:0, revealed:false, timerSeconds:0, questionEndsAt:null, createdAt:Date.now() };
   await sSet(`quiz-session:${code}`, session);
   // Record that this session was run, so results can be found again later even after
   // leaving this screen — the room code itself was never saved anywhere before this.
   PROF.quizSessionLog = PROF.quizSessionLog || [];
   PROF.quizSessionLog.push({ code, quizId:qid, quizTitle:qset.title, className: session.className, mode:'pending', startedAt: session.createdAt });
-  await sSet('quiz-session-log', PROF.quizSessionLog, false);
+  await sSet('quiz-session-log', PROF.quizSessionLog, true);
   PROF.activeQuizSession = session;
   PROF_VIEW = 'quiz-lobby';
   render();
@@ -544,7 +640,7 @@ function viewQuizLobby(){
 async function updateSessionLogMode(code, mode){
   PROF.quizSessionLog = PROF.quizSessionLog || [];
   const entry = PROF.quizSessionLog.find(e=>e.code===code);
-  if(entry){ entry.mode = mode; await sSet('quiz-session-log', PROF.quizSessionLog, false); }
+  if(entry){ entry.mode = mode; await sSet('quiz-session-log', PROF.quizSessionLog, true); }
 }
 function bindQuizLobby(){
   document.getElementById('back-quizcourse-lobby').addEventListener('click', ()=>{ PROF_VIEW='quiz-course'; render(); });
@@ -553,7 +649,7 @@ function bindQuizLobby(){
     const code = PROF.activeQuizSession.roomCode;
     await sDel(`quiz-session:${code}`);
     PROF.quizSessionLog = (PROF.quizSessionLog||[]).filter(e=>e.code!==code);
-    await sSet('quiz-session-log', PROF.quizSessionLog, false);
+    await sSet('quiz-session-log', PROF.quizSessionLog, true);
     PROF_VIEW='quiz-course'; render();
   });
   document.getElementById('lobby-start-live').addEventListener('click', async ()=>{
@@ -615,7 +711,7 @@ function bindQuizHistory(){
     for(const k of rosterKeys) await sDel(k);
     await sDel(`quiz-session:${code}`);
     PROF.quizSessionLog = (PROF.quizSessionLog||[]).filter(e=>e.code!==code);
-    await sSet('quiz-session-log', PROF.quizSessionLog, false);
+    await sSet('quiz-session-log', PROF.quizSessionLog, true);
     render();
   }));
 }
@@ -808,14 +904,14 @@ function bindQuizCreate(){
     });
     if(!valid.length){ document.getElementById('qz-error').textContent = 'Add at least one complete question.'; return; }
     const qid = PROF.editingQuizId || uid();
-    await sSet(`quiz-set:${qid}`, {id:qid, title, questions:valid}, false);
+    await sSet(`quiz-set:${qid}`, {id:qid, title, questions:valid}, true);
     if(PROF.editingQuizId){
       const idx = PROF.quizIndex.find(q=>q.id===qid);
       if(idx){ idx.title = title; idx.questionCount = valid.length; idx.subject = subject; idx.week = week; }
     } else {
       PROF.quizIndex.push({id:qid, title, questionCount:valid.length, subject, week, createdAt:Date.now()});
     }
-    await sSet('quiz-set-index', PROF.quizIndex, false);
+    await sSet('quiz-set-index', PROF.quizIndex, true);
     PROF.editingQuizId = null; PROF.editingQuizData = null; PROF.quizPrefill = null;
     PROF.viewingQuizSubject = subject;
     PROF_VIEW='quiz-course'; render();
@@ -1107,7 +1203,7 @@ function bindWCList(){
     for(const k of keys) await sDel(k);
     await sDel(`wc-session:${code}`);
     PROF.wcIndex = PROF.wcIndex.filter(w=>w.code!==code);
-    await sSet('wc-index', PROF.wcIndex, false);
+    await sSet('wc-index', PROF.wcIndex, true);
     render();
   }));
 }
@@ -1134,7 +1230,7 @@ function bindWCCreate(){
     const session = { roomCode:code, prompt, maxWords, createdAt:Date.now() };
     await sSet(`wc-session:${code}`, session);
     PROF.wcIndex.push({code, prompt, maxWords, createdAt:session.createdAt});
-    await sSet('wc-index', PROF.wcIndex, false);
+    await sSet('wc-index', PROF.wcIndex, true);
     PROF.activeWC = session;
     PROF_VIEW='wc-run'; render();
   });
